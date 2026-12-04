@@ -53,6 +53,50 @@ jobs:
           import * as fs from 'fs';
           import * as path from 'path';
 
+          const unreleasedHeading = '## main';
+          const featuresHeading = '### ✨ Features and improvements';
+          const bugFixesHeading = '### 🐞 Bug fixes';
+
+          /** Matches a conventional commit title such as `feat: ...` or `fix(scope)!: ...`, capturing its type. */
+          const conventionalTitle = /^(\w+)(?:\([^)]*\))?!?:/;
+
+          /**
+           * Returns where the section under `heading` starts and ends, searching from `from`. The section ends at
+           * the next heading of the same or a higher level. Returns null when `heading` is not found.
+           */
+          function findSection(text, heading, from = 0) {
+            const start = text.indexOf(heading, from);
+            if (start === -1) return null;
+            const level = heading.match(/^#+/)[0].length;
+            const nextHeading = new RegExp(`\\n#{1,${level}} `, 'g');
+            nextHeading.lastIndex = start + heading.length;
+            const next = nextHeading.exec(text);
+            return { start, end: next ? next.index + 1 : text.length };
+          }
+
+          /**
+           * Appends `lines` to the `subheading` part of the section under `heading`, or to the end of that section
+           * when `subheading` is null or the section has no such part.
+           */
+          function addToSection(text, heading, subheading, lines) {
+            if (lines.length === 0) return text;
+            const section = findSection(text, heading);
+            const target = (subheading && findSection(text.slice(0, section.end), subheading, section.start)) || section;
+            const body = text.slice(target.start, target.end).trimEnd();
+            return text.slice(0, target.start) + body + '\n' + lines.join('\n') + '\n\n' + text.slice(target.end);
+          }
+
+          /**
+           * Returns the changelog heading a PR is listed under, from the conventional commit type of its title:
+           * `feat` and `perf` under features, `fix` under bug fixes, and null for any other type.
+           */
+          function headingFor(title) {
+            const type = title.match(conventionalTitle)?.[1].toLowerCase();
+            if (type === 'feat' || type === 'perf') return featuresHeading;
+            if (type === 'fix') return bugFixesHeading;
+            return null;
+          }
+
           const versionType = process.argv[2];
           const preid = process.argv[3];
           const folders = process.argv[4];
@@ -139,8 +183,10 @@ jobs:
 
           console.log(`Found ${prNumbers.length} PRs since last tag`);
 
-          // Check which PR numbers are missing from changelog
-          const missingPrNumbers = prNumbers.filter(prNum => !changelog.includes(`#${prNum}`));
+          // Check which PR numbers are missing from the unreleased section of the changelog
+          const unreleasedSection = findSection(changelog, unreleasedHeading);
+          const unreleased = unreleasedSection ? changelog.slice(unreleasedSection.start, unreleasedSection.end) : changelog;
+          const missingPrNumbers = prNumbers.filter(prNum => !new RegExp(`#${prNum}\\b`).test(unreleased));
           const missingEntries = [];
           
           if (missingPrNumbers.length === 0) {
@@ -173,7 +219,7 @@ jobs:
 
                 const prUrl = repoFullName ? `https://github.com/${repoFullName}/pull/${pr.number}` : `#${pr.number}`;
                 const entry = `- ${pr.title} ([#${pr.number}](${prUrl})) (by [@${pr.author.login}](https://github.com/${pr.author.login}))`;
-                missingEntries.push(entry);
+                missingEntries.push({ heading: headingFor(pr.title), entry });
                 console.log(`Added: ${entry}`);
               } catch (error) {
                 console.log(`Could not fetch details for PR #${prNumber}: ${error.message}`);
@@ -181,7 +227,8 @@ jobs:
             }
           }
           
-          changelog = changelog.replace('## main', `## ${newVersion}`);
+          const versionHeading = `## ${newVersion}`;
+          changelog = changelog.replace(unreleasedHeading, versionHeading);
           changelog = changelog.replaceAll('- _...Add new stuff here..._\n', '');
           let changelogHeader = `## main
           ### ✨ Features and improvements
@@ -191,10 +238,15 @@ jobs:
           - _...Add new stuff here..._
           
           `;
-          if (missingEntries.length > 0) {
+          if (missingEntries.length > 0 && unreleasedSection) {
+            console.log(`Adding ${missingEntries.length} missing PR entries to the ${versionHeading} section`);
+            for (const heading of [featuresHeading, bugFixesHeading, null]) {
+              const lines = missingEntries.filter(e => e.heading === heading).map(e => e.entry);
+              changelog = addToSection(changelog, versionHeading, heading, lines);
+            }
+          } else if (missingEntries.length > 0) {
             console.log(`Adding ${missingEntries.length} missing PR entries to changelog`);
-            const entriesText = missingEntries.join('\n');
-            changelogHeader += entriesText + '\n'
+            changelogHeader += missingEntries.map(e => e.entry).join('\n') + '\n';
           }
           
           changelog = changelogHeader + changelog;
